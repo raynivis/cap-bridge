@@ -50,13 +50,28 @@ Consequências para o projeto:
 - O OpenCV no Windows abre a câmera em YUY2 por padrão, o que no MS2109 limita a resolução/fps. **É preciso pedir MJPEG explicitamente** (`CAP_PROP_FOURCC = 'MJPG'`) **antes** de definir a resolução.
 - Testar os dois backends do Windows: `CAP_DSHOW` (DirectShow) e `CAP_MSMF` (Media Foundation). Com essas placas, o DSHOW costuma ser mais previsível para MJPEG 1080p.
 
+### 2.3 Resultado real do probe (Fase 0, placa física testada)
+
+Rodado com `tools/probe_devices.py --probe-video --probe-audio --record` numa placa física:
+
+| Item | Esperado (teoria) | Medido na placa real |
+| --- | --- | --- |
+| VID:PID | `534D:2109` (MacroSilicon) | `345F:2109` — **clone/rebrand** do design MS2109 (mesmo PID, VID diferente) |
+| Backend de vídeo | DSHOW mais previsível | **Confirmado**: DSHOW funciona; **MSMF trava** (sem resposta) em todos os formatos testados |
+| FOURCC | MJPEG 1080p30 disponível pedindo `CAP_PROP_FOURCC='MJPG'` | **Não disponível**: a placa só entrega **YUY2**, independente de pedir MJPG ou YUY2 |
+| Melhor resolução real | 1080p30 em MJPEG | **1280x720 ≈ 23 fps reais** (YUY2, DSHOW). 1080p30 cai pra ~10 fps; 1080p60 é inutilizável (~1.5 fps) |
+| Áudio | Pode aparecer como 96 kHz mono (defeito do MS2109) | **48 kHz estéreo nativo** via WASAPI, sem o defeito — `44100` e `96000` são rejeitados pelo driver |
+| Canais L/R | Podem vir trocados | Com áudio real tocando, níveis RMS em L e R ficaram próximos (0,045 vs 0,044) — **sem evidência de inversão grosseira**, mas o teste não é conclusivo (precisa de uma fonte com canais bem diferentes entre si, ex. teste de balanço hard-left/hard-right) |
+
+**Consequência prática para o MVP:** não assumir MJPEG 1080p como padrão. O app deve negociar explicitamente `DSHOW + YUY2 + 1280x720`, com 1080p como opção manual sabendo que custa fps. Manter MSMF como opção, mas não como padrão, e com timeout de segurança ao abrir (essa placa trava nele).
+
 ---
 
 ## 3. Escopo
 
 ### Objetivos (v1)
 
-1. Listar as câmeras e as entradas de áudio do sistema **pelo nome** e detectar automaticamente o par que vem da mesma placa.
+1. Listar as câmeras e as entradas/saídas de áudio do sistema **pelo nome**, numa tela inicial onde o usuário escolhe manualmente qual câmera e qual áudio usar (sem depender de pareamento automático por VID/PID, que é frágil entre placas genéricas diferentes — ver seção 2.3). Oferecer **presets de resolução/formato** (ex.: 1280x720 YUY2, 1920x1080 YUY2/MJPG) para o usuário testar ao vivo e ver qual funciona melhor na placa dele.
 2. Mostrar o vídeo numa janela com tela cheia, modo sem bordas e "sempre no topo".
 3. Tocar o áudio da placa numa saída escolhida (padrão do sistema ou outra), com baixa latência.
 4. **Ajuste de sincronia** (slider de atraso de áudio em ms) e **correção de drift** para sessões longas.
@@ -298,24 +313,24 @@ capbridge = "capbridge.__main__:main"
 
 ### Fase 0: investigação (1–2 dias)
 
-- [ ] Script `probe_devices.py`: lista câmeras (nome, índice, VID/PID, backend) e áudio (nome, host API, canais, taxas suportadas).
-- [ ] Descobrir o chip da placa (VID:PID no Gerenciador de Dispositivos: `534d:2109` = MS2109).
-- [ ] Testar abrir o vídeo em DSHOW e MSMF, com MJPG e YUY2, em 720p/1080p; anotar fps real.
-- [ ] Testar o áudio: 48 kHz estéreo vs. 96 kHz mono, conferir se L/R estão trocados.
+- [x] Script `probe_devices.py`: lista câmeras (nome, índice, VID/PID, backend) e áudio (nome, host API, canais, taxas suportadas).
+- [x] Descobrir o chip da placa (VID:PID): `345F:2109`, clone/rebrand do MS2109 (ver seção 2.3).
+- [x] Testar abrir o vídeo em DSHOW e MSMF, com MJPG e YUY2, em 720p/1080p; anotar fps real (ver seção 2.3 — DSHOW + YUY2 720p é o melhor caso).
+- [x] Testar o áudio: 48 kHz estéreo vs. 96 kHz mono — confirmado 48 kHz estéreo nativo. L/R sem evidência de inversão, mas teste inconclusivo (precisa de fonte com canais assimétricos).
 - [ ] Protótipo rápido com Qt Multimedia para comparar latência.
 
 ### Fase 1: MVP (vídeo + áudio sem sincronia fina)
 
-- [ ] Janela PySide6 mostrando o vídeo (VideoWorker + "latest frame wins").
-- [ ] Passthrough de áudio com sounddevice (InputStream → ring buffer → OutputStream).
-- [ ] Seleção manual dos dispositivos.
-- [ ] Tela cheia, volume, mudo.
+- [x] Tela inicial de seleção: dropdowns de câmera, entrada de áudio e saída de áudio, mais presets de resolução/formato pra testar ao vivo.
+- [x] Janela PySide6 mostrando o vídeo (VideoWorker). Versão simples: emite todo frame lido; a política "descarta atrasados" de verdade fica pra Fase 2 se o buffer acumular na prática.
+- [x] Passthrough de áudio com sounddevice (InputStream → ring buffer → OutputStream). Testado de ponta a ponta na placa real: buffer fica estável (~26% ocupado), sem estourar.
+- [x] Tela cheia, volume, mudo — testados.
 
 ### Fase 2: sincronia e robustez
 
 - [ ] Slider de atraso + atalhos.
 - [ ] Correção de drift no ring buffer.
-- [ ] Pareamento automático câmera ↔ áudio.
+- [ ] Pareamento automático câmera ↔ áudio como sugestão opcional (não obrigatório — seleção manual continua sendo o caminho principal, ver objetivo 1 da seção 3).
 - [ ] Reconexão automática quando a placa é desplugada/replugada.
 - [ ] Config persistente.
 - [ ] Overlay de stats (fps de captura, fps de desenho, nível do buffer, under/overruns).
