@@ -55,6 +55,43 @@ class RingBuffer:
                 self._filled -= take
             return out
 
+    def pad(self, n: int) -> None:
+        """Insere N frames de silêncio, aumentando o atraso (nível do buffer).
+
+        Usado só para mudanças deliberadas e pontuais do atraso alvo (o
+        usuário moveu o slider) — um corte abrupto ali é esperado. Para a
+        correção contínua de drift, usar stretch(), que é bem menos audível.
+        """
+        if n <= 0:
+            return
+        self.write(np.zeros((n, self._channels), dtype="float32"))
+
+    def stretch(self, n: int) -> None:
+        """Repete a amostra mais recente N vezes (correção de drift).
+
+        Mais discreto que inserir silêncio: evita um corte abrupto no
+        áudio quando o buffer precisa crescer um pouco para acompanhar
+        o atraso alvo.
+        """
+        if n <= 0:
+            return
+        with self._lock:
+            if self._filled == 0:
+                last_sample = np.zeros(self._channels, dtype="float32")
+            else:
+                last_index = (self._write_pos - 1) % self._capacity
+                last_sample = self._data[last_index].copy()
+        self.write(np.tile(last_sample, (n, 1)))
+
+    def drop(self, n: int) -> None:
+        """Descarta N frames mais antigos, reduzindo o atraso (nível do buffer)."""
+        with self._lock:
+            n = min(n, self._filled)
+            if n <= 0:
+                return
+            self._read_pos = (self._read_pos + n) % self._capacity
+            self._filled -= n
+
     @property
     def level(self) -> int:
         with self._lock:

@@ -328,12 +328,14 @@ capbridge = "capbridge.__main__:main"
 
 ### Fase 2: sincronia e robustez
 
-- [ ] Slider de atraso + atalhos.
-- [ ] Correção de drift no ring buffer.
-- [ ] Pareamento automático câmera ↔ áudio como sugestão opcional (não obrigatório — seleção manual continua sendo o caminho principal, ver objetivo 1 da seção 3).
-- [ ] Reconexão automática quando a placa é desplugada/replugada.
-- [ ] Config persistente.
-- [ ] Overlay de stats (fps de captura, fps de desenho, nível do buffer, under/overruns).
+- [x] Slider de atraso (0–500ms) + atalhos `[`/`]` (±5ms).
+- [x] Correção de drift no ring buffer. Medido na placa real: ~16ms/s de descompasso entre o clock da entrada (placa) e da saída (alto-falantes do PC) — bem mais que um drift "comum". A correção usa um passo proporcional ao tamanho do bloco de áudio (até 10% por callback, não um valor fixo em ms) pra escalar com qualquer taxa de drift, e `stretch()` (repete a última amostra) em vez de silêncio puro, menos perceptível. Testado 10s com a GUI completa rodando: buffer estável, 0 underruns/overruns.
+- [x] Pareamento automático câmera ↔ áudio como sugestão opcional — botão "Sugerir áudio da mesma placa" na tela de seleção (heurística por nome: "USB Audio"/"Digital Audio"). Testado e funciona com a placa real.
+- [x] Reconexão automática quando a placa é desplugada/replugada — implementada (vídeo: detecta falha repetida de leitura e tenta reabrir por nome/VID:PID; áudio: timer verifica `is_active()`, incluindo um detector de "sem callback há muito tempo", e reinicia). **Bug real encontrado no teste físico e corrigido:** abrir `cv2.VideoCapture` para um dispositivo que acabou de sumir pode travar por tempo indefinido (mesmo tipo de travamento visto na Fase 0 com formatos não suportados); como isso acontecia dentro do próprio loop de reconexão, ele nunca mais tentava de novo. Corrigido isolando a abertura numa thread auxiliar descartável com timeout de 8s — testado com uma câmera inexistente por 20s seguidos sem travar, tentando a cada ~1,5s. **Segundo bug encontrado no teste físico real** (sintoma: áudio reconectava, vídeo não): quando o timeout vencia mas a thread auxiliar conseguia abrir a câmera *depois*, esse `VideoCapture` ficava órfão numa fila que ninguém mais lia — nunca era liberado de verdade (dependia do coletor de lixo, que pode demorar), prendendo o dispositivo físico e bloqueando a tentativa seguinte no mesmo dispositivo. Corrigido com um sinalizador de abandono + uma varredura (`_reap_abandoned`) que libera essas capturas órfãs antes de cada nova tentativa. Testado em isolado (unit test) e com a placa real (uso normal, sem travamento nem vazamento). Reconexão completa após desplugue físico real ainda não foi testada de novo depois dessa correção.
+- [x] Config persistente — feito já na Fase 1, ampliado agora pra guardar nome/VID:PID (mais robusto que só índice) e o atraso escolhido.
+- [x] Overlay de stats (F3): fps de captura, nível do buffer de áudio em ms (atual vs. alvo), contadores de underrun/overrun. (fps de desenho da UI não incluído — o fps de captura já é o indicador relevante aqui.)
+- [x] **Ajuste de UX pós-teste real:** a barra de controles (volume/dispositivos/etc.) nunca mostra mensagens transitórias de "tentando reconectar" — reconexão de áudio agora é silenciosa. Erros reais (ex.: falha ao iniciar áudio) aparecem como notificação sobre a própria tela de vídeo, não na barra.
+- [x] **Terceiro bug de reconexão encontrado no teste físico e corrigido:** um desplugue/replugue rápido (poucos segundos) muitas vezes não faz `cap.read()` falhar — o grafo do DirectShow fica "congelado", devolvendo sempre sucesso com o mesmo frame antigo, sem nunca sinalizar erro. A detecção por "falhas de leitura seguidas" nunca disparava nesse caso. Adicionado um segundo detector: compara uma amostra subsampleada de cada frame; se a imagem não mudar por 5s, trata como desconexão e força reabertura. Testado 9s com vídeo real mudando: nenhum falso positivo. **Confirmado funcionando pelo usuário com desplugue físico real.**
 
 ### Fase 3: acabamento
 

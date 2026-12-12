@@ -7,9 +7,16 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
+    QPushButton,
     QVBoxLayout,
 )
+
+# Pistas de nome usadas só pra SUGERIR qual entrada de áudio pertence à
+# mesma placa de captura da câmera escolhida. É uma ajuda opcional — a
+# seleção manual continua sendo o caminho principal (ver PLANEJAMENTO.md).
+_AUDIO_NAME_HINTS = ("usb audio", "digital audio", "usb digital")
 
 from capbridge import config
 from capbridge.devices import (
@@ -42,10 +49,17 @@ class SettingsDialog(QDialog):
         self.audio_output_combo = QComboBox()
         self.audio_output_combo.addItems([opt.label for opt in self.audio_output_options])
 
+        self.suggest_button = QPushButton("Sugerir áudio da mesma placa")
+        self.suggest_button.clicked.connect(self._suggest_audio_input)
+
+        audio_input_row = QHBoxLayout()
+        audio_input_row.addWidget(self.audio_input_combo)
+        audio_input_row.addWidget(self.suggest_button)
+
         form = QFormLayout()
         form.addRow("Câmera (placa de captura):", self.camera_combo)
         form.addRow("Formato/resolução:", self.preset_combo)
-        form.addRow("Entrada de áudio:", self.audio_input_combo)
+        form.addRow("Entrada de áudio:", audio_input_row)
         form.addRow("Saída de áudio:", self.audio_output_combo)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -80,20 +94,48 @@ class SettingsDialog(QDialog):
         i = self.audio_output_combo.currentIndex()
         return self.audio_output_options[i] if 0 <= i < len(self.audio_output_options) else None
 
+    def _suggest_audio_input(self) -> None:
+        for i, opt in enumerate(self.audio_input_options):
+            name_lower = opt.name.lower()
+            if any(hint in name_lower for hint in _AUDIO_NAME_HINTS):
+                self.audio_input_combo.setCurrentIndex(i)
+                return
+
     def select_by_settings(self, settings: config.Settings) -> None:
+        # Prefere casar por nome (e VID:PID, no caso da câmera), já que o
+        # índice numérico pode mudar entre reinícios ou ao desplugar/religar
+        # o dispositivo. Cai pro índice só se não achar por nome.
         for i, opt in enumerate(self.camera_options):
-            if opt.index == settings.camera_index and opt.backend_name == settings.camera_backend_name:
+            if opt.name == settings.camera_name and opt.vid == settings.camera_vid and opt.pid == settings.camera_pid:
                 self.camera_combo.setCurrentIndex(i)
                 break
+        else:
+            for i, opt in enumerate(self.camera_options):
+                if opt.index == settings.camera_index and opt.backend_name == settings.camera_backend_name:
+                    self.camera_combo.setCurrentIndex(i)
+                    break
+
         for i, preset in enumerate(VIDEO_PRESETS):
             if preset["label"] == settings.video_preset_label:
                 self.preset_combo.setCurrentIndex(i)
                 break
+
         for i, opt in enumerate(self.audio_input_options):
-            if opt.index == settings.audio_input_index:
+            if opt.name == settings.audio_input_name:
                 self.audio_input_combo.setCurrentIndex(i)
                 break
+        else:
+            for i, opt in enumerate(self.audio_input_options):
+                if opt.index == settings.audio_input_index:
+                    self.audio_input_combo.setCurrentIndex(i)
+                    break
+
         for i, opt in enumerate(self.audio_output_options):
-            if opt.index == settings.audio_output_index:
+            if opt.name == settings.audio_output_name:
                 self.audio_output_combo.setCurrentIndex(i)
                 break
+        else:
+            for i, opt in enumerate(self.audio_output_options):
+                if opt.index == settings.audio_output_index:
+                    self.audio_output_combo.setCurrentIndex(i)
+                    break

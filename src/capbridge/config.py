@@ -9,6 +9,9 @@ from pathlib import Path
 
 
 def config_path() -> Path:
+    override = os.environ.get("CAPBRIDGE_CONFIG_PATH")
+    if override:
+        return Path(override)
     appdata = os.environ.get("APPDATA", str(Path.home()))
     return Path(appdata) / "CapBridge" / "config.json"
 
@@ -17,11 +20,17 @@ def config_path() -> Path:
 class Settings:
     camera_index: int | None = None
     camera_backend_name: str | None = None
+    camera_name: str | None = None
+    camera_vid: int | None = None
+    camera_pid: int | None = None
     video_preset_label: str | None = None
     audio_input_index: int | None = None
+    audio_input_name: str | None = None
     audio_output_index: int | None = None
+    audio_output_name: str | None = None
     volume: float = 1.0
     muted: bool = False
+    delay_ms: float = 80.0
 
 
 def load_settings() -> Settings:

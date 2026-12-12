@@ -30,6 +30,7 @@ AUDIO_SAMPLERATE_PRESETS = [48000, 44100, 96000]
 @dataclass
 class CameraOption:
     label: str
+    name: str
     index: int
     backend_name: str
     backend: int
@@ -40,6 +41,7 @@ class CameraOption:
 @dataclass
 class AudioOption:
     label: str
+    name: str
     index: int
     hostapi_name: str
     max_input_channels: int
@@ -55,6 +57,7 @@ def list_camera_options() -> list[CameraOption]:
             options.append(
                 CameraOption(
                     label=f"[{backend_name}] {cam.name}{vidpid}",
+                    name=cam.name,
                     index=cam.index,
                     backend_name=backend_name,
                     backend=backend,
@@ -75,6 +78,7 @@ def _audio_options(filter_key: str) -> list[AudioOption]:
         options.append(
             AudioOption(
                 label=f"{dev['name']} ({hostapi_name})",
+                name=dev["name"],
                 index=idx,
                 hostapi_name=hostapi_name,
                 max_input_channels=dev["max_input_channels"],

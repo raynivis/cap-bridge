@@ -3,11 +3,13 @@ import sys
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from capbridge import config
+from capbridge.logging_setup import setup_logging
 from capbridge.ui.main_window import MainWindow
 from capbridge.ui.settings_dialog import SettingsDialog
 
 
 def run() -> int:
+    setup_logging()
     app = QApplication(sys.argv)
 
     dialog = SettingsDialog()
