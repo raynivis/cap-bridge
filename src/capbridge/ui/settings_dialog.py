@@ -20,6 +20,7 @@ _AUDIO_NAME_HINTS = ("usb audio", "digital audio", "usb digital")
 
 from capbridge import config
 from capbridge.devices import (
+    AUDIO_FORMAT_PRESETS,
     VIDEO_PRESETS,
     list_audio_input_options,
     list_audio_output_options,
@@ -49,6 +50,9 @@ class SettingsDialog(QDialog):
         self.audio_output_combo = QComboBox()
         self.audio_output_combo.addItems([opt.label for opt in self.audio_output_options])
 
+        self.audio_format_combo = QComboBox()
+        self.audio_format_combo.addItems([preset["label"] for preset in AUDIO_FORMAT_PRESETS])
+
         self.suggest_button = QPushButton("Sugerir áudio da mesma placa")
         self.suggest_button.clicked.connect(self._suggest_audio_input)
 
@@ -61,6 +65,7 @@ class SettingsDialog(QDialog):
         form.addRow("Formato/resolução:", self.preset_combo)
         form.addRow("Entrada de áudio:", audio_input_row)
         form.addRow("Saída de áudio:", self.audio_output_combo)
+        form.addRow("Forçar formato de áudio:", self.audio_format_combo)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
@@ -94,6 +99,10 @@ class SettingsDialog(QDialog):
         i = self.audio_output_combo.currentIndex()
         return self.audio_output_options[i] if 0 <= i < len(self.audio_output_options) else None
 
+    def selected_audio_format(self):
+        i = self.audio_format_combo.currentIndex()
+        return AUDIO_FORMAT_PRESETS[i] if 0 <= i < len(AUDIO_FORMAT_PRESETS) else AUDIO_FORMAT_PRESETS[0]
+
     def _suggest_audio_input(self) -> None:
         for i, opt in enumerate(self.audio_input_options):
             name_lower = opt.name.lower()
@@ -111,7 +120,7 @@ class SettingsDialog(QDialog):
                 break
         else:
             for i, opt in enumerate(self.camera_options):
-                if opt.index == settings.camera_index and opt.backend_name == settings.camera_backend_name:
+                if opt.index == settings.camera_index:
                     self.camera_combo.setCurrentIndex(i)
                     break
 
@@ -139,3 +148,8 @@ class SettingsDialog(QDialog):
                 if opt.index == settings.audio_output_index:
                     self.audio_output_combo.setCurrentIndex(i)
                     break
+
+        for i, preset in enumerate(AUDIO_FORMAT_PRESETS):
+            if preset["label"] == settings.audio_format_label:
+                self.audio_format_combo.setCurrentIndex(i)
+                break

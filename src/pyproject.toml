@@ -9,6 +9,7 @@ dependencies = [
   "numpy>=2.1",
   "sounddevice>=0.5",
   "cv2-enumerate-cameras>=1.1",
+  "imageio-ffmpeg>=0.6",
 ]
 
 [project.optional-dependencies]

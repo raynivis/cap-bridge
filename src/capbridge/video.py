@@ -1,47 +1,57 @@
 """VideoWorker: captura em thread separada, com reconexão automática.
 
-Se a placa for desplugada, cap.read() começa a falhar. Depois de um
-tempo sem frame nenhum, o worker considera a placa desconectada, libera
-o VideoCapture e tenta reabrir periodicamente — procurando de novo pelo
-nome/VID:PID (não só pelo índice numérico, que o Windows pode
-reatribuir quando o dispositivo é replugado).
+Captura via ffmpeg (o próprio backend dshow do ffmpeg), não mais
+cv2.VideoCapture. O OpenCV nunca negocia MJPG de verdade nessa placa
+(mesmo pedindo MJPG, sempre volta YUY2 — confirmado manualmente — o que
+trava a banda em ~10fps a 1080p) e o backend MSMF do OpenCV trava ao
+abrir. O ffmpeg, construindo o próprio grafo DirectShow, consegue
+negociar MJPG igual ao app Câmera do Windows: confirmado manualmente
+1920x1080@60 sustentado na placa real.
 
-Abrir um VideoCapture para um dispositivo que acabou de sumir pode
-TRAVAR por tempo indefinido dentro do próprio cv2.VideoCapture(...) —
-isso foi medido na Fase 0 (algumas combinações de formato levam dezenas
-de segundos, e um dispositivo removido pode nunca retornar). Por isso a
-abertura roda numa thread auxiliar descartável, com um timeout: se não
-responder a tempo, o loop de reconexão simplesmente tenta de novo depois
-— em vez de ficar preso pra sempre esperando uma chamada que talvez
-nunca volte.
+Um processo `ffmpeg -f dshow ...` é iniciado com stdout em pipe,
+entregando frames bgr24 crus (tamanho fixo = width*height*3 bytes cada).
+Uma thread auxiliar só fica lendo esse pipe e empilhando frames prontos
+numa fila pequena (no máximo 2 — descarta o mais velho se encher, pra
+não acumular atraso); o loop principal consome com `queue.get(timeout=…)`,
+o que dá um timeout de verdade tanto pra abrir quanto pra detectar um
+travamento no meio da captura — diferente de um `stream.read()` direto,
+que pode ficar bloqueado pra sempre sem decurso de EOF nem erro.
+
+Isso também simplifica a reconexão: quando dá timeout (abrindo ou no
+meio da captura), quem está esperando sempre tem a referência direta do
+`subprocess.Popen` e pode matá-lo na hora — diferente do cv2.VideoCapture
+antigo, que podia travar indefinidamente dentro da própria chamada de
+abertura (medido na Fase 0), exigindo um esquema de "abandonar e colher
+depois" só pra não vazar o handle do dispositivo.
+
+Mesmo assim, mantemos o detector de "imagem parada" como rede de
+segurança extra, pro caso de a placa ficar devolvendo o mesmo frame sem
+nunca travar o processo nem fechar o pipe.
 """
 
 from __future__ import annotations
 
 import logging
 import queue
+import subprocess
 import threading
 import time
 
 import cv2
 import numpy as np
 from cv2_enumerate_cameras import enumerate_cameras
+from imageio_ffmpeg import get_ffmpeg_exe
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QImage
 
-_MAX_CONSECUTIVE_FAILURES = 60  # ~2s sem frame -> considera desconectada
 _RECONNECT_WAIT_SECONDS = 1.5
 _OPEN_TIMEOUT_SECONDS = 8.0
-# Um desplugue/replugue rápido (poucos segundos) muitas vezes nem chega a
-# fazer cap.read() falhar: o grafo do DirectShow fica "congelado",
-# devolvendo sempre sucesso com o mesmo frame antigo, sem nunca sinalizar
-# erro. Por isso também detectamos "imagem parada" comparando uma
-# amostra subsampleada do frame — se não mudar por tempo demais, trata
-# como desconexão de qualquer jeito.
+_FRAME_TIMEOUT_SECONDS = 5.0  # sem frame nenhum por esse tempo -> desconexão
 _FREEZE_CHECK_STRIDE = 16
-_FREEZE_SECONDS = 5.0
+_FREEZE_SECONDS = 5.0  # imagem sem mudar por esse tempo -> desconexão
 
 _log = logging.getLogger(__name__)
+_FFMPEG_EXE = get_ffmpeg_exe()
 
 
 class VideoWorker(QThread):
@@ -49,15 +59,19 @@ class VideoWorker(QThread):
     error = Signal(str)
     connected = Signal(bool)
     fps_measured = Signal(float)
+    # (timestamp, brilho médio do frame) — usado pela calibração automática
+    # de atraso (calibration.py) pra achar o instante de um flash/mudança
+    # visual nítida.
+    brightness_sample = Signal(float, float)
 
     def __init__(
         self,
         camera_index: int,
-        backend: int,
-        fourcc: str,
         width: int,
         height: int,
         fps: int,
+        vcodec: str | None = None,
+        pixel_format: str | None = None,
         name: str | None = None,
         vid: int | None = None,
         pid: int | None = None,
@@ -65,124 +79,133 @@ class VideoWorker(QThread):
     ) -> None:
         super().__init__(parent)
         self._camera_index = camera_index
-        self._backend = backend
-        self._fourcc = fourcc
         self._width = width
         self._height = height
         self._fps = fps
+        self._vcodec = vcodec
+        self._pixel_format = pixel_format
         self._name = name
         self._vid = vid
         self._pid = pid
         self._running = False
-        self._pending_abandoned: list["queue.Queue"] = []
+        self._frame_size = width * height * 3  # bgr24
 
     def run(self) -> None:
         self._running = True
-        _log.info("worker iniciado: index=%s backend=%s name=%r vid=%s pid=%s", self._camera_index, self._backend, self._name, self._vid, self._pid)
+        _log.info("worker iniciado: name=%r vid=%s pid=%s %sx%s@%s", self._name, self._vid, self._pid, self._width, self._height, self._fps)
         while self._running:
-            index = self._resolve_index()
-            _log.debug("tentando abrir índice=%s", index)
-            cap = self._open_with_timeout(index)
-            if cap is None:
-                _log.warning("falha ao abrir índice=%s — aguardando %.1fs pra tentar de novo", index, _RECONNECT_WAIT_SECONDS)
+            name = self._resolve_name()
+            if name is None:
+                _log.warning("câmera %r não encontrada na enumeração", self._name)
+                self.error.emit("Câmera não encontrada. Tentando de novo…")
+                self._wait(_RECONNECT_WAIT_SECONDS)
+                continue
+
+            opened = self._open_with_timeout(name)
+            if opened is None:
+                _log.warning("falha ao abrir %r — aguardando %.1fs pra tentar de novo", name, _RECONNECT_WAIT_SECONDS)
                 self.error.emit("Não foi possível abrir a câmera. Tentando de novo…")
                 self._wait(_RECONNECT_WAIT_SECONDS)
                 continue
 
-            _log.info("câmera aberta com sucesso em índice=%s", index)
+            proc, frame_queue, first_frame = opened
+            _log.info("câmera %r aberta com sucesso via ffmpeg", name)
             self.connected.emit(True)
-            self._read_loop(cap)
-            cap.release()
+            self._read_loop(frame_queue, first_frame)
+            self._terminate(proc)
             if self._running:
-                _log.warning("perdeu o sinal de vídeo (muitas leituras falhando seguidas) — tentando reconectar")
+                _log.warning("perdeu o sinal de vídeo — tentando reconectar")
                 self.connected.emit(False)
                 self._wait(_RECONNECT_WAIT_SECONDS)
         _log.info("worker encerrado (stop() chamado)")
 
-    def _open_with_timeout(self, index: int) -> cv2.VideoCapture | None:
-        self._reap_abandoned()
+    def _ffmpeg_args(self, name: str) -> list[str]:
+        args = [_FFMPEG_EXE, "-hide_banner", "-loglevel", "error", "-f", "dshow"]
+        if self._vcodec:
+            args += ["-vcodec", self._vcodec]
+        elif self._pixel_format:
+            args += ["-pixel_format", self._pixel_format]
+        args += [
+            "-video_size", f"{self._width}x{self._height}",
+            "-framerate", str(self._fps),
+            "-i", f"video={name}",
+            "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+        ]
+        return args
 
-        result: queue.Queue = queue.Queue(maxsize=1)
-        abandoned = threading.Event()
-        opener = threading.Thread(target=self._try_open, args=(index, result, abandoned), daemon=True)
-        opener.start()
+    def _open_with_timeout(self, name: str) -> tuple[subprocess.Popen, "queue.Queue[bytes | None]", bytes] | None:
         try:
-            return result.get(timeout=_OPEN_TIMEOUT_SECONDS)
-        except queue.Empty:
-            # A thread auxiliar pode ainda estar presa num cv2.VideoCapture
-            # que nunca retorna. `abandoned` avisa que, se ela terminar
-            # mais tarde (com sucesso ou não), deve liberar o dispositivo
-            # sozinha — sem isso, um VideoCapture aberto com sucesso DEPOIS
-            # do timeout ficaria esquecido numa fila que ninguém mais lê,
-            # prendendo o dispositivo até o coletor de lixo passar (o que
-            # pode nunca acontecer logo, e bloquearia a próxima tentativa
-            # de reconexão no mesmo dispositivo). `_reap_abandoned` ainda
-            # cobre a brecha de corrida entre o aviso e o `put` da thread.
-            _log.warning("abertura do índice=%s não respondeu em %.1fs — abandonando essa tentativa", index, _OPEN_TIMEOUT_SECONDS)
-            abandoned.set()
-            self._pending_abandoned.append(result)
+            proc = subprocess.Popen(
+                self._ffmpeg_args(name),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            _log.warning("falha ao iniciar o ffmpeg: %s", exc)
             return None
 
-    def _reap_abandoned(self) -> None:
-        """Libera qualquer VideoCapture de uma tentativa já desistida que acabou abrindo com sucesso depois do timeout."""
-        still_pending = []
-        for q in self._pending_abandoned:
-            try:
-                cap = q.get_nowait()
-            except queue.Empty:
-                still_pending.append(q)
-            else:
-                if cap is not None:
-                    _log.info("tentativa abandonada acabou abrindo a câmera depois do timeout — liberando pra não travar o dispositivo")
-                    cap.release()
-        self._pending_abandoned = still_pending
-
-    def _try_open(self, index: int, result: "queue.Queue", abandoned: threading.Event) -> None:
-        cap = cv2.VideoCapture(index, self._backend)
-        if not cap.isOpened():
-            _log.debug("índice=%s: cv2.VideoCapture.isOpened() == False", index)
-            cap.release()
-            if not abandoned.is_set():
-                result.put(None)
-            return
-
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self._fourcc))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._height)
-        cap.set(cv2.CAP_PROP_FPS, self._fps)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # descarta frames antigos no driver, quando suportado
-
-        ok, _ = cap.read()
-        if not ok or abandoned.is_set():
-            _log.debug("índice=%s: primeiro cap.read() falhou=%s (abandoned=%s)", index, not ok, abandoned.is_set())
-            cap.release()
-            if not ok and not abandoned.is_set():
-                result.put(None)
-            return
+        frame_queue: "queue.Queue[bytes | None]" = queue.Queue(maxsize=2)
+        threading.Thread(target=self._reader_thread, args=(proc, frame_queue), daemon=True).start()
 
         try:
-            result.put(cap, block=False)
-        except queue.Full:
-            cap.release()
+            first = frame_queue.get(timeout=_OPEN_TIMEOUT_SECONDS)
+        except queue.Empty:
+            first = None
 
-    def _read_loop(self, cap: cv2.VideoCapture) -> None:
-        consecutive_failures = 0
+        if first is None:
+            # Ou a abertura falhou rápido (dshow não achou o dispositivo),
+            # ou travou sem dar erro — nos dois casos matamos o processo
+            # direto: diferente do cv2.VideoCapture antigo, aqui sempre
+            # temos a referência na mão, sem precisar "abandonar e colher
+            # depois" (a thread leitora termina sozinha ao ver o pipe
+            # fechar, não segura handle nenhum de dispositivo).
+            self._terminate(proc)
+            return None
+
+        return proc, frame_queue, first
+
+    def _reader_thread(self, proc: subprocess.Popen, frame_queue: "queue.Queue[bytes | None]") -> None:
+        while True:
+            data = _read_exact(proc.stdout, self._frame_size)
+            while True:
+                try:
+                    frame_queue.put_nowait(data)
+                    break
+                except queue.Full:
+                    try:
+                        frame_queue.get_nowait()  # descarta o mais velho, mantém baixa latência
+                    except queue.Empty:
+                        pass
+            if data is None:
+                return  # EOF: processo morreu ou fechou o stdout — thread termina sozinha
+
+    def _read_loop(self, frame_queue: "queue.Queue[bytes | None]", first_frame: bytes) -> None:
         frames_since_stat = 0
         last_stat = time.perf_counter()
         last_signature: np.ndarray | None = None
         last_change_time = time.perf_counter()
+
+        pending: bytes | None = first_frame
         while self._running:
-            ok, frame = cap.read()
-            if not ok:
-                consecutive_failures += 1
-                if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
-                    _log.warning("%d leituras seguidas falharam — desistindo deste VideoCapture", consecutive_failures)
+            if pending is not None:
+                data = pending
+                pending = None
+            else:
+                try:
+                    data = frame_queue.get(timeout=_FRAME_TIMEOUT_SECONDS)
+                except queue.Empty:
+                    _log.warning("nenhum frame recebido por %.1fs — tratando como desconexão", _FRAME_TIMEOUT_SECONDS)
                     return
-                continue
-            consecutive_failures = 0
+            if data is None:
+                _log.warning("ffmpeg parou de entregar frames (EOF) — tratando como desconexão")
+                return
+
+            frame = np.frombuffer(data, dtype=np.uint8).reshape(self._height, self._width, 3)
 
             now = time.perf_counter()
             signature = frame[::_FREEZE_CHECK_STRIDE, ::_FREEZE_CHECK_STRIDE]
+            self.brightness_sample.emit(now, float(signature.mean()))
             if last_signature is None or not np.array_equal(signature, last_signature):
                 last_signature = signature.copy()
                 last_change_time = now
@@ -199,21 +222,29 @@ class VideoWorker(QThread):
                 frames_since_stat = 0
                 last_stat = now
 
-    def _resolve_index(self) -> int:
-        if self._name is None:
-            return self._camera_index
+    def _terminate(self, proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            proc.kill()
         try:
-            cams = enumerate_cameras(self._backend)
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def _resolve_name(self) -> str | None:
+        if self._name is None:
+            return None
+        try:
+            cams = enumerate_cameras(cv2.CAP_DSHOW)
         except cv2.error as exc:
             _log.warning("enumerate_cameras falhou: %s", exc)
-            return self._camera_index
+            return self._name
 
         _log.debug("enumerate_cameras viu: %s", [(c.index, c.name, c.vid, c.pid) for c in cams])
         for cam in cams:
             if cam.name == self._name and cam.vid == self._vid and cam.pid == self._pid:
-                return cam.index
-        _log.debug("câmera %r (%s:%s) não encontrada na enumeração — usando último índice conhecido %s", self._name, self._vid, self._pid, self._camera_index)
-        return self._camera_index
+                return cam.name
+        _log.debug("câmera %r (%s:%s) não encontrada na enumeração", self._name, self._vid, self._pid)
+        return None
 
     def _wait(self, seconds: float) -> None:
         deadline = time.perf_counter() + seconds
@@ -225,10 +256,24 @@ class VideoWorker(QThread):
         self.wait(2000)
 
 
+def _read_exact(stream, size: int) -> bytes | None:
+    """Lê exatamente `size` bytes do stdout do ffmpeg, ou None no EOF."""
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:  # EOF: o processo morreu ou fechou o stdout
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _bgr_to_qimage(frame) -> QImage:
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    height, width, channels = rgb.shape
+    # QImage lê BGR diretamente (Format_BGR888) — evita a conversão de cor
+    # cv2.cvtColor (um passo a mais, por frame, que não faz falta).
+    height, width, channels = frame.shape
     bytes_per_line = channels * width
-    # .copy() para a QImage ter seu próprio buffer: o array do OpenCV é
-    # reaproveitado no próximo cap.read() e seria sobrescrito.
-    return QImage(rgb.data, width, height, bytes_per_line, QImage.Format.Format_RGB888).copy()
+    # .copy() para a QImage ter seu próprio buffer: o array do ffmpeg é
+    # reaproveitado na próxima leitura e seria sobrescrito.
+    return QImage(frame.data, width, height, bytes_per_line, QImage.Format.Format_BGR888).copy()

@@ -83,12 +83,28 @@ class RingBuffer:
                 last_sample = self._data[last_index].copy()
         self.write(np.tile(last_sample, (n, 1)))
 
-    def drop(self, n: int) -> None:
-        """Descarta N frames mais antigos, reduzindo o atraso (nível do buffer)."""
+    def drop(self, n: int, fade: int = 32) -> None:
+        """Descarta N frames mais antigos, reduzindo o atraso (nível do buffer).
+
+        Corte seco (só avançar read_pos) cria uma descontinuidade audível
+        toda vez que a correção de drift dispara — mais perceptível quanto
+        mais perto de zero for o atraso-alvo, porque aí a correção precisa
+        disparar com muito mais frequência. Por isso, logo depois do corte,
+        suaviza os primeiros `fade` samples com um crossfade linear a partir
+        do nível do último sample já tocado — assim a transição não soa
+        como um estalo/"chiado", mesmo disparando a cada poucos callbacks.
+        """
         with self._lock:
             n = min(n, self._filled)
             if n <= 0:
                 return
+            actual_fade = min(fade, self._filled - n)
+            if actual_fade > 0:
+                before_idx = (self._read_pos - 1) % self._capacity
+                reference = self._data[before_idx].copy()
+                idx = (self._read_pos + n + np.arange(actual_fade)) % self._capacity
+                t = (np.arange(1, actual_fade + 1, dtype="float32") / actual_fade).reshape(-1, 1)
+                self._data[idx] = self._data[idx] * t + reference * (1 - t)
             self._read_pos = (self._read_pos + n) % self._capacity
             self._filled -= n
 

@@ -34,6 +34,7 @@ def run() -> int:
         preset=dialog.selected_preset(),
         audio_input=dialog.selected_audio_input(),
         audio_output=dialog.selected_audio_output(),
+        audio_format=dialog.selected_audio_format(),
     )
     window.show()
     return app.exec()

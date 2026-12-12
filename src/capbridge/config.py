@@ -19,7 +19,6 @@ def config_path() -> Path:
 @dataclass
 class Settings:
     camera_index: int | None = None
-    camera_backend_name: str | None = None
     camera_name: str | None = None
     camera_vid: int | None = None
     camera_pid: int | None = None
@@ -28,9 +27,11 @@ class Settings:
     audio_input_name: str | None = None
     audio_output_index: int | None = None
     audio_output_name: str | None = None
+    audio_format_label: str | None = None
     volume: float = 1.0
     muted: bool = False
     delay_ms: float = 80.0
+    invert_channels: bool = False
 
 
 def load_settings() -> Settings:
