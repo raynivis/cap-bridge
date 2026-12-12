@@ -140,6 +140,7 @@ class VideoWorker(QThread):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
             _log.warning("falha ao iniciar o ffmpeg: %s", exc)
